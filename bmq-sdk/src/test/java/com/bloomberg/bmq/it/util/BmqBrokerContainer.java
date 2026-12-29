@@ -31,6 +31,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
@@ -84,15 +85,27 @@ public class BmqBrokerContainer implements BmqBroker {
 
         logger.info("Use '{}' directory for broker logs", logsPath);
 
-        docker(
+        final List<String> args = new ArrayList<>();
+        Collections.addAll(
+                args,
                 "create",
                 "--name",
                 name,
                 "-p",
                 opts.brokerUri().getPort() + ":" + BROKER_DEFAULT_PORT,
                 "-v",
-                logsPath + ":" + CONTAINER_TMP_LOGS,
-                IMAGE_NAME);
+                logsPath + ":" + CONTAINER_TMP_LOGS);
+
+        // Optional memory limit, e.g. "4g", so that a runaway broker is
+        // OOM-killed inside its container instead of exhausting the host.
+        final String memory = System.getProperty("it.dockerMemory");
+        if (memory != null && !memory.isEmpty()) {
+            logger.info("Limit '{}' container memory to {}", name, memory);
+            Collections.addAll(args, "--memory", memory, "--memory-swap", memory);
+        }
+
+        args.add(IMAGE_NAME);
+        docker(args.toArray(new String[0]));
 
         return new BmqBrokerContainer(opts, name, tmpDir);
     }

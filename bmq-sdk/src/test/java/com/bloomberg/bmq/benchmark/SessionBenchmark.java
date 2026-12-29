@@ -144,6 +144,13 @@ public class SessionBenchmark {
         private AbstractSession session;
         private Queue queue;
 
+        // Keep the broker output after a failure, for diagnosis
+        private boolean keepBrokerLogs = false;
+
+        public void keepBrokerLogs() {
+            keepBrokerLogs = true;
+        }
+
         public TestSession(Consumer<PushMessage> pushConsumer, Consumer<AckMessage> ackConsumer) {
             this.pushConsumer = Argument.expectNonNull(pushConsumer, "pushConsumer");
             this.ackConsumer = Argument.expectNonNull(ackConsumer, "ackConsumer");
@@ -195,14 +202,18 @@ public class SessionBenchmark {
             logger.info("Broker successfully started");
         }
 
+        // The stop methods may be called twice: after a failed iteration and
+        // again from the trial teardown.
         public void stopBroker() throws IOException {
-            logger.info("Stopping the broker");
-
             if (broker == null) {
-                throw new IllegalStateException("Broker already stopped");
+                return;
             }
 
-            broker.setDropTmpFolder();
+            logger.info("Stopping the broker");
+
+            if (!keepBrokerLogs) {
+                broker.setDropTmpFolder();
+            }
             broker.close();
             broker = null;
 
@@ -223,11 +234,11 @@ public class SessionBenchmark {
         }
 
         public void stopSession() {
-            logger.info("Stopping the session");
-
             if (session == null) {
-                throw new IllegalStateException("Session already stopped");
+                return;
             }
+
+            logger.info("Stopping the session");
 
             try {
                 session.stop(DEFAULT_TIMEOUT);
@@ -237,8 +248,12 @@ public class SessionBenchmark {
             }
 
             logger.info("Lingering the session");
-            session.linger();
-            logger.info("Session linger complete");
+            try {
+                session.linger();
+                logger.info("Session linger complete");
+            } finally {
+                session = null;
+            }
         }
 
         public void openQueue(long flags) {
@@ -270,20 +285,21 @@ public class SessionBenchmark {
         }
 
         public void closeQueue() {
-            logger.info("Closing the queue [{}]", uri);
-
-            if (queue == null || !queue.isOpen()) {
-                throw new IllegalStateException("The queue already closed");
+            if (queue == null) {
+                return;
             }
 
             try {
-                queue.close(DEFAULT_TIMEOUT);
-                logger.info("Successfully closed the queue [{}]", uri);
+                if (queue.isOpen()) {
+                    logger.info("Closing the queue [{}]", uri);
+                    queue.close(DEFAULT_TIMEOUT);
+                    logger.info("Successfully closed the queue [{}]", uri);
+                }
             } catch (BMQException e) {
                 logger.warn("BMQException when closing the queue [{}]:", uri, e);
+            } finally {
+                queue = null;
             }
-
-            queue = null;
         }
 
         public void post(int size, CompressionAlgorithm compression) {
@@ -349,9 +365,29 @@ public class SessionBenchmark {
     // "TearDown" the state object after each benchmark
     @TearDown(Level.Trial)
     public void stop() throws IOException {
-        session.closeQueue();
-        session.stopSession();
-        session.stopBroker();
+        try {
+            session.closeQueue();
+        } finally {
+            try {
+                session.stopSession();
+            } finally {
+                session.stopBroker();
+            }
+        }
+    }
+
+    // JMH does not call the trial teardown when a benchmark method throws,
+    // and the forked VM then leaks the session threads and the broker
+    // container. Stop them here before rethrowing.
+    private RuntimeException stopAfterFailure(RuntimeException e) {
+        logger.error("Benchmark iteration failed, stopping the session and the broker");
+        session.keepBrokerLogs();
+        try {
+            stop();
+        } catch (IOException | RuntimeException suppressed) {
+            e.addSuppressed(suppressed);
+        }
+        return e;
     }
 
     // Single message benchmarks
@@ -452,13 +488,26 @@ public class SessionBenchmark {
     }
 
     private void sendReceive(int rawMsgSize, CompressionAlgorithm compression) {
-        session.post(rawMsgSize, compression);
+        try {
+            session.post(rawMsgSize, compression);
 
-        // Wait for PUSH message
-        awaitPushMessages(1, PUSH_PROCESS_TIMEOUT_SEC);
+            // Wait for PUSH message
+            awaitPushMessages(1, PUSH_PROCESS_TIMEOUT_SEC);
+        } catch (RuntimeException e) {
+            throw stopAfterFailure(e);
+        }
     }
 
     private void sendReceiveBatch(
+            int batchSize, int rawMsgSize, CompressionAlgorithm compression, boolean confirmLater) {
+        try {
+            doSendReceiveBatch(batchSize, rawMsgSize, compression, confirmLater);
+        } catch (RuntimeException e) {
+            throw stopAfterFailure(e);
+        }
+    }
+
+    private void doSendReceiveBatch(
             int batchSize, int rawMsgSize, CompressionAlgorithm compression, boolean confirmLater) {
 
         if (confirmLater) {

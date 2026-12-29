@@ -31,6 +31,10 @@ on:
         description: "Extra JMH arguments, e.g. '-wf 0 -wi 0 -i 1' for a quick run"
         required: false
         default: ""
+      broker_memory:
+        description: "Memory limit of each broker container (docker --memory)"
+        required: false
+        default: "4g"
   schedule:
     - cron: "23 4 * * 0"
 
@@ -58,8 +62,10 @@ jobs:
     env:
       BENCH_REGEX: ${{ inputs.benchmarks || '.*' }}
       JMH_ARGS: ${{ inputs.jmh_args }}
+      BROKER_MEMORY: ${{ inputs.broker_memory || '4g' }}
       BENCH_DIR: bmq-sdk/src/test/java/com/bloomberg/bmq/benchmark
       DOMAIN_FILE: bmq-sdk/src/test/docker/config/domains/bmq.bench.mem.priority.json
+      CONTAINER_FILE: bmq-sdk/src/test/java/com/bloomberg/bmq/it/util/BmqBrokerContainer.java
     steps:
     - name: Checkout benchmark sources
       if: matrix.ref != ''
@@ -82,6 +88,7 @@ jobs:
         rm -rf "sdk/$BENCH_DIR"
         cp -r "bench/$BENCH_DIR" "sdk/$BENCH_DIR"
         cp "bench/$DOMAIN_FILE" "sdk/$DOMAIN_FILE"
+        cp "bench/$CONTAINER_FILE" "sdk/$CONTAINER_FILE"
         git -C sdk log -1 --format='Benchmarking %H %s'
         git -C sdk status --short
 
@@ -113,9 +120,22 @@ jobs:
       if: matrix.ref != ''
       working-directory: sdk
       run: |
+        # Record host and container memory while the benchmarks run
+        mkdir -p "$GITHUB_WORKSPACE/diag"
+        while true; do
+          echo "=== $(date -u +%T)"
+          free -m | sed -n '1,2p'
+          ps -eo rss,comm --sort=-rss | head -6
+          docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'
+          sleep 15
+        done > "$GITHUB_WORKSPACE/diag/memory.log" 2>&1 &
+        monitor=$!
+        trap 'kill $monitor' EXIT
+
         jar=$(ls bmq-sdk/target/bmq-sdk-*-perf-tests.jar)
         # JMH forks inherit these JVM options
-        java -Dit.dockerImage=bmq-broker-java-it -jar "$jar" \
+        java -Dit.dockerImage=bmq-broker-java-it -Dit.dockerMemory="$BROKER_MEMORY" \
+          -jar "$jar" \
           -rf json -rff "$GITHUB_WORKSPACE/results.json" \
           $JMH_ARGS "$BENCH_REGEX"
 
@@ -133,9 +153,29 @@ jobs:
           exit 1
         fi
 
+    - name: Save leftover broker containers
+      if: always() && matrix.ref != ''
+      run: |
+        mkdir -p diag/containers
+        for c in $(docker ps -a --format '{{.Names}}' --filter name=bmq-broker-java-it); do
+          docker inspect -f '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}} oomkilled={{.State.OOMKilled}}' "$c" \
+            | tee -a diag/containers/state.txt
+          docker logs "$c" > "diag/containers/$c.log" 2>&1 || true
+        done
+        [ -s diag/containers/state.txt ] && echo "::warning::Leftover broker containers, see the diagnostics artifact" || true
+
     - name: Remove broker containers
       if: always() && matrix.ref != ''
       run: sdk/bmq-sdk/src/test/bin/docker-cleanup.sh || true
+
+    - name: Upload diagnostics
+      if: always() && matrix.ref != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: diagnostics-${{ matrix.side }}
+        path: diag
+        if-no-files-found: ignore
+        retention-days: 14
 
     - name: Upload results
       if: always() && matrix.ref != ''
