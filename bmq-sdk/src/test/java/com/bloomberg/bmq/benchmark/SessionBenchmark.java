@@ -35,13 +35,13 @@ import com.bloomberg.bmq.SessionEventHandler;
 import com.bloomberg.bmq.Uri;
 import com.bloomberg.bmq.impl.infr.util.Argument;
 import com.bloomberg.bmq.it.util.BmqBroker;
-import com.bloomberg.bmq.it.util.TestTools;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Date;
+import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -304,8 +304,10 @@ public class SessionBenchmark {
             queue.post(msg);
         }
 
+        // The benchmark domain has higher quotas than the IT domains, so that
+        // batches of unconfirmed messages fit in the queue.
         private static Uri createUniqueUri() {
-            return BmqBroker.Domains.Priority.generateQueueUri();
+            return new Uri("bmq://" + BENCH_DOMAIN + "/java-bench-" + UUID.randomUUID());
         }
     }
 
@@ -317,10 +319,14 @@ public class SessionBenchmark {
     private static final int SIZE_5_MIB = 5 * 1024 * 1024;
     private static final int SIZE_60_MIB = 60 * 1024 * 1024;
 
+    // See src/test/docker/config/domains
+    private static final String BENCH_DOMAIN = "bmq.bench.mem.priority";
+
     // Upper bound to wait for a single PUSH message
     private static final int PUSH_PROCESS_TIMEOUT_SEC = 10;
 
     private final Semaphore batchSema = new Semaphore(0);
+    private volatile AckMessage failedAck;
     private final TestSession session;
 
     private Blackhole blackhole;
@@ -449,7 +455,7 @@ public class SessionBenchmark {
         session.post(rawMsgSize, compression);
 
         // Wait for PUSH message
-        TestTools.acquireSema(batchSema, PUSH_PROCESS_TIMEOUT_SEC);
+        awaitPushMessages(1, PUSH_PROCESS_TIMEOUT_SEC);
     }
 
     private void sendReceiveBatch(
@@ -469,8 +475,7 @@ public class SessionBenchmark {
         logger.info("Sent {} PUT messages", batchSize);
 
         // Wait for PUSH messages
-        int semaphoreTimeout = batchSize * PUSH_PROCESS_TIMEOUT_SEC;
-        TestTools.acquireSema(batchSema, batchSize, semaphoreTimeout);
+        awaitPushMessages(batchSize, batchSize * PUSH_PROCESS_TIMEOUT_SEC);
 
         if (confirmLater) {
             logger.info("Confirm received PUSH messages: {}", pushMessages.size());
@@ -481,6 +486,33 @@ public class SessionBenchmark {
                 PushMessage msg = pushMessages.remove();
                 confirm(msg);
             }
+        }
+    }
+
+    // Wait for 'count' PUSH messages. Fail the benchmark iteration if the
+    // broker rejects a PUT (no PUSH will arrive for it) or on timeout, rather
+    // than measuring the wait.
+    private void awaitPushMessages(int count, int timeoutSec) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec);
+        try {
+            while (!batchSema.tryAcquire(count, 100, TimeUnit.MILLISECONDS)) {
+                checkAcks();
+                if (System.nanoTime() - deadline > 0) {
+                    throw new IllegalStateException(
+                            "Timed out after " + timeoutSec + "s waiting for PUSH messages");
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted waiting for PUSH messages", e);
+        }
+        checkAcks();
+    }
+
+    private void checkAcks() {
+        final AckMessage ack = failedAck;
+        if (ack != null) {
+            throw new IllegalStateException("PUT rejected by the broker: " + ack.status());
         }
     }
 
@@ -509,5 +541,10 @@ public class SessionBenchmark {
     private void onAckMessage(AckMessage msg) {
         // Uncomment to see additional information in log
         // logger.info("ACK message with {} status", msg.status());
+
+        if (!msg.status().isSuccess() && failedAck == null) {
+            logger.error("Unexpected ACK status: {}", msg.status());
+            failedAck = msg;
+        }
     }
 }
