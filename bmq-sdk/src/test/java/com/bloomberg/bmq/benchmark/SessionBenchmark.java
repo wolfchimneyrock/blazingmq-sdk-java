@@ -335,7 +335,11 @@ public class SessionBenchmark {
     private static final int SIZE_5_MIB = 5 * 1024 * 1024;
     private static final int SIZE_60_MIB = 60 * 1024 * 1024;
 
-    // See src/test/docker/config/domains
+    // See src/test/docker/config/domains. Besides higher quotas, the domain
+    // disables the deduplication history ("deduplicationTimeMs": 0): the
+    // broker's in-memory storage keeps the payload of each confirmed message
+    // in that history, and at benchmark rates a 5 minute history exhausts
+    // the broker's memory within a minute or two.
     private static final String BENCH_DOMAIN = "bmq.bench.mem.priority";
 
     // Upper bound to wait for a single PUSH message

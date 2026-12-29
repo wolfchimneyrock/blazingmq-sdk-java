@@ -3,7 +3,7 @@
         "location": "local",
         "parameters": {
             "maxDeliveryAttempts": 0,
-            "deduplicationTimeMs": 300000,
+            "deduplicationTimeMs": 0,
             "consistency": {
                 "eventual": {}
             },
