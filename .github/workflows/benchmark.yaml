@@ -44,6 +44,10 @@ on:
         description: "Memory limit of each broker container (docker --memory)"
         required: false
         default: "4g"
+      jvm_options:
+        description: "Extra JVM options for all benchmark JVMs (JAVA_TOOL_OPTIONS), e.g. '-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=diag'"
+        required: false
+        default: ""
   schedule:
     - cron: "23 4 * * 0"
 
@@ -133,6 +137,11 @@ jobs:
         done
 
     - name: Run benchmarks
+      env:
+        # Unlike -jvmArgsAppend, this does not replace the heap sizes set in
+        # the @Fork annotations. Relative paths are under the workspace, and
+        # files written to 'diag' are uploaded with the diagnostics.
+        JAVA_TOOL_OPTIONS: ${{ inputs.jvm_options }}
       run: |
         # Record host and container memory while the benchmarks run
         mkdir -p diag results

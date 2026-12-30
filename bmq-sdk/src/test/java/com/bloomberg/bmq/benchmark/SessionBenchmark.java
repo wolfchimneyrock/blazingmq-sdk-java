@@ -382,16 +382,18 @@ public class SessionBenchmark {
 
     // JMH does not call the trial teardown when a benchmark method throws,
     // and the forked VM then leaks the session threads and the broker
-    // container. Stop them here before rethrowing.
-    private RuntimeException stopAfterFailure(RuntimeException e) {
+    // container. Stop them here before rethrowing. Errors such as
+    // OutOfMemoryError are included; the held PUSH messages are dropped first
+    // so that stopping has memory to work with.
+    private void stopAfterFailure(Throwable e) {
+        pushMessages = null;
         logger.error("Benchmark iteration failed, stopping the session and the broker");
-        session.keepBrokerLogs();
         try {
+            session.keepBrokerLogs();
             stop();
-        } catch (IOException | RuntimeException suppressed) {
+        } catch (IOException | RuntimeException | Error suppressed) {
             e.addSuppressed(suppressed);
         }
-        return e;
     }
 
     // Single message benchmarks
@@ -497,8 +499,9 @@ public class SessionBenchmark {
 
             // Wait for PUSH message
             awaitPushMessages(1, PUSH_PROCESS_TIMEOUT_SEC);
-        } catch (RuntimeException e) {
-            throw stopAfterFailure(e);
+        } catch (RuntimeException | Error e) {
+            stopAfterFailure(e);
+            throw e;
         }
     }
 
@@ -506,8 +509,9 @@ public class SessionBenchmark {
             int batchSize, int rawMsgSize, CompressionAlgorithm compression, boolean confirmLater) {
         try {
             doSendReceiveBatch(batchSize, rawMsgSize, compression, confirmLater);
-        } catch (RuntimeException e) {
-            throw stopAfterFailure(e);
+        } catch (RuntimeException | Error e) {
+            stopAfterFailure(e);
+            throw e;
         }
     }
 
