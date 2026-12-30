@@ -3,14 +3,19 @@ name: Benchmarks
 # Runs the JMH benchmarks (SessionBenchmark, ApplicationDataBenchmark)
 # against a dockerized broker.
 #
-# Manual runs can compare two refs. Both refs are benchmarked with the
-# benchmark sources and the benchmark domain config of the ref this workflow
-# runs from, so only the SDK code differs between the two results.
+# Manual runs compare two refs. Both refs are benchmarked with the benchmark
+# sources and the benchmark domain config of the ref this workflow runs from,
+# so only the SDK code differs between the two results.
+#
+# To keep the comparison fair on noisy shared runners, both refs run in the
+# same job, against the same broker image, in several rounds. Each round runs
+# one JMH fork per ref, alternating the order (base/head, head/base, ...) to
+# cancel out drift. The summary reports the per-round head/base ratios.
 #
 # Scheduled runs benchmark 'main' only, to catch broken benchmarks.
 #
 # A run fails if any benchmark errors out (e.g. a timeout or OOM), never on
-# the scores themselves: shared runners are too noisy for that.
+# the scores themselves.
 
 on:
   workflow_dispatch:
@@ -27,10 +32,14 @@ on:
         description: "JMH benchmark regex"
         required: false
         default: ".*"
-      jmh_args:
-        description: "Extra JMH arguments, e.g. '-wf 0 -wi 0 -i 1' for a quick run"
+      rounds:
+        description: "Rounds; each runs one fork per ref"
         required: false
-        default: ""
+        default: "3"
+      jmh_args:
+        description: "JMH arguments per fork (overrides the annotations)"
+        required: false
+        default: "-wi 1 -w 30s -i 3 -r 30s"
       broker_memory:
         description: "Memory limit of each broker container (docker --memory)"
         required: false
@@ -48,113 +57,143 @@ permissions:
 
 jobs:
   benchmark:
-    name: "Benchmark ${{ matrix.side }}"
+    name: "Benchmark"
     runs-on: ubuntu-latest
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - side: base
-            ref: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || '' }}
-          - side: head
-            ref: ${{ github.event_name == 'workflow_dispatch' && inputs.head_ref || 'main' }}
+    timeout-minutes: 350
     env:
+      BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || '' }}
+      HEAD_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.head_ref || 'main' }}
       BENCH_REGEX: ${{ inputs.benchmarks || '.*' }}
-      JMH_ARGS: ${{ inputs.jmh_args }}
+      ROUNDS: ${{ inputs.rounds || '1' }}
+      JMH_ARGS: ${{ github.event_name == 'workflow_dispatch' && inputs.jmh_args || '-wi 1 -w 30s -i 3 -r 30s' }}
       BROKER_MEMORY: ${{ inputs.broker_memory || '4g' }}
       BENCH_DIR: bmq-sdk/src/test/java/com/bloomberg/bmq/benchmark
       DOMAIN_FILE: bmq-sdk/src/test/docker/config/domains/bmq.bench.mem.priority.json
       CONTAINER_FILE: bmq-sdk/src/test/java/com/bloomberg/bmq/it/util/BmqBrokerContainer.java
     steps:
     - name: Checkout benchmark sources
-      if: matrix.ref != ''
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         path: bench
         persist-credentials: false
 
-    - name: Checkout ${{ matrix.ref }}
-      if: matrix.ref != ''
+    - name: Checkout base ${{ env.BASE_REF }}
+      if: env.BASE_REF != ''
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        ref: ${{ matrix.ref }}
-        path: sdk
+        ref: ${{ env.BASE_REF }}
+        path: base
+        persist-credentials: false
+
+    - name: Checkout head ${{ env.HEAD_REF }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ env.HEAD_REF }}
+        path: head
         persist-credentials: false
 
     - name: Use benchmark sources from this workflow's ref
-      if: matrix.ref != ''
       run: |
-        rm -rf "sdk/$BENCH_DIR"
-        cp -r "bench/$BENCH_DIR" "sdk/$BENCH_DIR"
-        cp "bench/$DOMAIN_FILE" "sdk/$DOMAIN_FILE"
-        cp "bench/$CONTAINER_FILE" "sdk/$CONTAINER_FILE"
-        git -C sdk log -1 --format='Benchmarking %H %s'
-        git -C sdk status --short
+        sides=head
+        [ -n "$BASE_REF" ] && sides="base head"
+        echo "SIDES=$sides" >> "$GITHUB_ENV"
+        for side in $sides; do
+          rm -rf "$side/$BENCH_DIR"
+          cp -r "bench/$BENCH_DIR" "$side/$BENCH_DIR"
+          cp "bench/$DOMAIN_FILE" "$side/$DOMAIN_FILE"
+          cp "bench/$CONTAINER_FILE" "$side/$CONTAINER_FILE"
+          git -C "$side" log -1 --format="$side: %H %s"
+          git -C "$side" status --short
+        done
 
     - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
-      if: matrix.ref != ''
       with:
         distribution: 'zulu'
         java-version: '21'
 
     - name: Log in to GHCR
-      if: matrix.ref != ''
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
       with:
         registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
+    # Built once, so both refs run against the same broker
     - name: Build broker image
-      if: matrix.ref != ''
-      working-directory: sdk/bmq-sdk/src/test/docker
-      run: docker build --tag bmq-broker-java-it --build-arg "image=ghcr.io/bloomberg/blazingmq:latest" .
+      working-directory: bench/bmq-sdk/src/test/docker
+      run: |
+        docker pull ghcr.io/bloomberg/blazingmq:latest
+        docker inspect -f 'Broker image: {{index .RepoDigests 0}}' ghcr.io/bloomberg/blazingmq:latest
+        docker build --tag bmq-broker-java-it --build-arg "image=ghcr.io/bloomberg/blazingmq:latest" .
 
-    - name: Build benchmarks JAR
-      if: matrix.ref != ''
-      working-directory: sdk
-      run: mvn --batch-mode -Pbenchmarks -DskipTests -Dspotbugs.skip=true package
+    - name: Build benchmark JARs
+      run: |
+        for side in $SIDES; do
+          (cd "$side" && mvn --batch-mode -Pbenchmarks -DskipTests -Dspotbugs.skip=true package)
+        done
 
     - name: Run benchmarks
-      if: matrix.ref != ''
-      working-directory: sdk
       run: |
         # Record host and container memory while the benchmarks run
-        mkdir -p "$GITHUB_WORKSPACE/diag"
+        mkdir -p diag results
         while true; do
           echo "=== $(date -u +%T)"
           free -m | sed -n '1,2p'
           ps -eo rss,comm --sort=-rss | head -6
           docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'
           sleep 15
-        done > "$GITHUB_WORKSPACE/diag/memory.log" 2>&1 &
+        done > diag/memory.log 2>&1 &
         monitor=$!
         trap 'kill $monitor' EXIT
 
-        jar=$(ls bmq-sdk/target/bmq-sdk-*-perf-tests.jar)
-        # JMH forks inherit these JVM options
-        java -Dit.dockerImage=bmq-broker-java-it -Dit.dockerMemory="$BROKER_MEMORY" \
-          -jar "$jar" \
-          -rf json -rff "$GITHUB_WORKSPACE/results.json" \
-          $JMH_ARGS "$BENCH_REGEX"
+        for round in $(seq 1 "$ROUNDS"); do
+          # Alternate the order each round
+          order=$SIDES
+          [ $((round % 2)) -eq 0 ] && order=$(echo $SIDES | tr ' ' '\n' | tac | tr '\n' ' ')
+          for side in $order; do
+            echo "::group::Round $round: $side"
+            jar=$(ls $side/bmq-sdk/target/bmq-sdk-*-perf-tests.jar)
+            # JMH forks inherit these JVM options
+            java -Dit.dockerImage=bmq-broker-java-it -Dit.dockerMemory="$BROKER_MEMORY" \
+              -jar "$jar" \
+              -rf json -rff "results/$side-$round.json" \
+              -f 1 -wf 0 $JMH_ARGS "$BENCH_REGEX"
+            echo "::endgroup::"
+          done
+        done
 
     - name: Check all benchmarks produced a result
-      if: matrix.ref != ''
-      working-directory: sdk
       run: |
-        jar=$(ls bmq-sdk/target/bmq-sdk-*-perf-tests.jar)
+        jar=$(ls head/bmq-sdk/target/bmq-sdk-*-perf-tests.jar)
         expected=$(java -jar "$jar" -l "$BENCH_REGEX" | tail -n +2 | sort)
-        actual=$(jq -r '.[].benchmark' "$GITHUB_WORKSPACE/results.json" | sort)
-        missing=$(comm -23 <(echo "$expected") <(echo "$actual"))
-        if [ -n "$missing" ]; then
-          echo "::error::Benchmarks without a result (see the run log):"
-          echo "$missing"
-          exit 1
-        fi
+        status=0
+        for f in results/*.json; do
+          missing=$(comm -23 <(echo "$expected") <(jq -r '.[].benchmark' "$f" | sort))
+          if [ -n "$missing" ]; then
+            echo "::error::Benchmarks without a result in $f (see the run log):"
+            echo "$missing"
+            status=1
+          fi
+        done
+        exit $status
+
+    - name: Write summary table
+      if: always()
+      run: |
+        shopt -s nullglob
+        {
+          echo "### Benchmarks"
+          echo
+          echo "base: \`${BASE_REF:-none}\`, head: \`$HEAD_REF\`, rounds: $ROUNDS, JMH args: \`$JMH_ARGS\`"
+          echo
+          echo "Base and head show the mean +- standard deviation of the per-round scores."
+          echo
+          jq -rn -f bench/.github/scripts/benchmark-summary.jq results/*.json
+        } >> "$GITHUB_STEP_SUMMARY"
+        cat "$GITHUB_STEP_SUMMARY"
 
     - name: Save leftover broker containers
-      if: always() && matrix.ref != ''
+      if: always()
       run: |
         mkdir -p diag/containers
         for c in $(docker ps -a --format '{{.Names}}' --filter name=bmq-broker-java-it); do
@@ -165,82 +204,36 @@ jobs:
         [ -s diag/containers/state.txt ] && echo "::warning::Leftover broker containers, see the diagnostics artifact" || true
 
     - name: Remove broker containers
-      if: always() && matrix.ref != ''
-      run: sdk/bmq-sdk/src/test/bin/docker-cleanup.sh || true
+      if: always()
+      run: bench/bmq-sdk/src/test/bin/docker-cleanup.sh || true
 
     - name: Upload diagnostics
-      if: always() && matrix.ref != ''
+      if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: diagnostics-${{ matrix.side }}
+        name: diagnostics
         path: diag
         if-no-files-found: ignore
         retention-days: 14
 
     - name: Upload results
-      if: always() && matrix.ref != ''
+      if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: results-${{ matrix.side }}
-        path: results.json
+        name: results
+        path: results
         if-no-files-found: ignore
         retention-days: 30
 
     - name: Compress broker logs
-      if: failure() && matrix.ref != ''
+      if: failure()
       run: tar -zcf broker_logs.tar.gz -C /tmp bmq-broker || true
 
     - name: Upload broker logs
-      if: failure() && matrix.ref != ''
+      if: failure()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: broker-logs-${{ matrix.side }}
+        name: broker-logs
         path: broker_logs.tar.gz
         if-no-files-found: ignore
         retention-days: 5
-
-  summary:
-    name: "Summary"
-    needs: benchmark
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        pattern: results-*
-
-    - name: Write summary table
-      env:
-        BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || '' }}
-        HEAD_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.head_ref || 'main' }}
-      run: |
-        for side in base head; do
-          if [ -f "results-$side/results.json" ]; then
-            cp "results-$side/results.json" "results-$side.json"
-          else
-            echo '[]' > "results-$side.json"
-          fi
-        done
-        {
-          echo "### Benchmarks"
-          echo
-          echo "base: \`${BASE_REF:-none}\`, head: \`$HEAD_REF\`"
-          echo
-          jq -rn --slurpfile b results-base.json --slurpfile h results-head.json '
-            def byname: map({key: (.benchmark | split(".") | .[-2:] | join(".")),
-                             value: .primaryMetric}) | from_entries;
-            def r3: . * 1000 | round / 1000;
-            # scoreError is the string "NaN" with a single iteration
-            def fmt: if . == null then "-"
-                     elif (.scoreError | type) == "number"
-                     then "\(.score | r3) +- \(.scoreError | r3) \(.scoreUnit)"
-                     else "\(.score | r3) \(.scoreUnit)" end;
-            ($b[0] | byname) as $B | ($h[0] | byname) as $H |
-            "| Benchmark | Base | Head | Head/Base |",
-            "|---|---:|---:|---:|",
-            (($B + $H) | keys[] as $n |
-              "| \($n) | \($B[$n] | fmt) | \($H[$n] | fmt) | " +
-              (if $B[$n] and $H[$n] and $B[$n].score > 0
-               then "\($H[$n].score / $B[$n].score * 100 | round / 100)x" else "-" end) + " |")'
-        } >> "$GITHUB_STEP_SUMMARY"
-        cat "$GITHUB_STEP_SUMMARY"
